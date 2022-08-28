@@ -9,6 +9,21 @@ defmodule Sender do
     {:ok, "email_sent"}
   end
 
+  def send_long_email(email) do
+    Process.sleep(25000)
+    send_email(email)
+  end
+
+  def await_notify_all(emails) do
+    emails
+    |> Enum.map(fn email ->
+      Task.async(fn ->
+        send_email(email)
+      end)
+    end)
+    |> Enum.map(&Task.await/1)
+  end
+
   def async_notify_all(emails) do
     Enum.each(emails, fn email ->
       Task.start(fn ->

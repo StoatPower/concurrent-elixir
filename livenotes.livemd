@@ -1,0 +1,90 @@
+# Concurrent Data Processing in Elixir
+
+## Chapter 1
+
+### IEx Tip #1 - Preload Data
+
+You can scaffold functions and data to have available in every `iex` session by creating a `.iex.exs` file at the root of the project and loading it with whatever you want. Next time you run `iex -S mix`, that file and its contents will be loaded.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Tasks
+
+The `Task` module contains a number of functions for running code asynchronously and concurrently. One of them is `start/1`.
+
+For example:
+
+```elixir
+Task.start(fn -> IO.puts("Hello async world!") end)
+```
+
+#### Retrieving the Result of a Task
+
+`Task.start/1` has one limitation by design; it does not return the result of the function that was executed. Most of the time, you need the result, which you can do with `Task.async/1`, which returns a `%Task{}` struct.
+
+```elixir
+task =
+  Task.async(fn ->
+    Process.sleep(3000)
+    IO.puts("Hello async world!")
+    {:ok, "said hello"}
+  end)
+```
+
+When you need the result of the task, you can retrieve it using the `task` variable. It contains the following info:
+
+* `owner` is the PID of the process that started the `Task` process
+* `pid` is the identifier of the `Task` process itself
+* `ref` is the *process monitor reference*
+
+To retreive the result of the task, you can use either `Task.await/1` or `Task.yield/1` which accept a `Task` struct as an argument. **There is an important difference between the two, so choose wisely.** They both stop the program and try to retreive the result of the task. The difference comes from tehw ay they handle *process timeouts*.
+
+Process timeouts ensure that processes don't get stuck waiting forever. For example:
+
+###### Task.await/1
+
+```elixir
+Task.async(fn ->
+  Process.sleep(30000)
+  IO.puts("Hello async world!")
+  {:ok, "said hello"}
+end)
+|> Task.await()
+```
+
+After piping the long-running process to `Task.await/1`, we timeout after 5 seconds and get an exception. When using `await/1`, we expect a task to finish within a certain amount of time. By default, it is set to 5000ms. You can cahnge this by passing an integer with the amount of ms as a second argument to `await/2` like so: `Task.await(task, 10_000)`. You can also disable the timeout by passing `:infinity`.
+
+In comparison, `Task.yield/1` simply returns `nil` if the task hasn't completed on time. The default timeout is also 5000ms. **You can also do `Task.yield(task)` repeatedly to check for a result, which is not allowed by `await/1`.** A completed task will either return `{:ok, result}` or `{:exit, reason}`.
+
+###### Task.yield/1
+
+```elixir
+task =
+  Task.async(fn ->
+    Process.sleep(30000)
+    IO.puts("Hello async world!")
+    {:ok, "said hello"}
+  end)
+
+Task.yield(task)
+
+Process.sleep(5000)
+
+Task.yield(task)
+
+Process.sleep(10000)
+
+Task.yield(task)
+
+Process.sleep(20000)
+
+Task.yield(task)
+
+Task.shutdown(task, :brutal_kill)
+```
+
+Note that you will only get the result from `yield/1` once, and subsequent calls will return `nil`.
+
+What happens if the task is stuck and never finishes? While `await/1` takes care of stopping the task, `yield/1` will leave it running. It is a good idea to stop the task manually by calling `Task.shutdown(task)`. The `shutdown/1` function also accepts a timeout and gives the process a last chance to complete, before stopping it. If it completes, you will receive the result as normal. You can also a stop a process immediately by passing `:brutal_kill` as a second argument.
+
+Very often a task timeout justifies an exception, in which case `await/1` is more convenient. Whenever you require more control over the timeout and shutdown, you can switch to `yield/1` and `shutdown/1`

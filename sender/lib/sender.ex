@@ -14,6 +14,12 @@ defmodule Sender do
     send_email(email)
   end
 
+  def async_stream_notify_all(emails) do
+    emails
+    |> Task.async_stream(&send_email/1)
+    |> Enum.to_list()
+  end
+
   def await_notify_all(emails) do
     emails
     |> Enum.map(fn email ->

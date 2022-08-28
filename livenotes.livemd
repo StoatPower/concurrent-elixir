@@ -1,14 +1,23 @@
 # Concurrent Data Processing in Elixir
 
-## Chapter 1
+```elixir
+emails = [
+  "hello@world.com",
+  "hola@world.com",
+  "nihao@world.com",
+  "konnichiwa@world.com"
+]
+```
 
-### IEx Tip #1 - Preload Data
+## 1. Easy Concurrency with the Task Module
+
+##### IEx Tip #1 - Preload Data
 
 You can scaffold functions and data to have available in every `iex` session by creating a `.iex.exs` file at the root of the project and loading it with whatever you want. Next time you run `iex -S mix`, that file and its contents will be loaded.
 
 <!-- livebook:{"break_markdown":true} -->
 
-### Tasks
+### The Task Module
 
 The `Task` module contains a number of functions for running code asynchronously and concurrently. One of them is `start/1`.
 
@@ -61,22 +70,22 @@ In comparison, `Task.yield/1` simply returns `nil` if the task hasn't completed 
 ```elixir
 task =
   Task.async(fn ->
-    Process.sleep(30000)
+    Process.sleep(3000)
     IO.puts("Hello async world!")
     {:ok, "said hello"}
   end)
 
 Task.yield(task)
 
-Process.sleep(5000)
+Process.sleep(500)
 
 Task.yield(task)
 
-Process.sleep(10000)
+Process.sleep(1000)
 
 Task.yield(task)
 
-Process.sleep(20000)
+Process.sleep(2000)
 
 Task.yield(task)
 
@@ -88,3 +97,53 @@ Note that you will only get the result from `yield/1` once, and subsequent calls
 What happens if the task is stuck and never finishes? While `await/1` takes care of stopping the task, `yield/1` will leave it running. It is a good idea to stop the task manually by calling `Task.shutdown(task)`. The `shutdown/1` function also accepts a timeout and gives the process a last chance to complete, before stopping it. If it completes, you will receive the result as normal. You can also a stop a process immediately by passing `:brutal_kill` as a second argument.
 
 Very often a task timeout justifies an exception, in which case `await/1` is more convenient. Whenever you require more control over the timeout and shutdown, you can switch to `yield/1` and `shutdown/1`
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Managing Series of Tasks
+
+We don't want to fire up a million tasks at once, because that would overload the system. Likewise, we don't want to fire them off one at at ime, because it would take forever. We need a happy middle ground. That's where `Task.async_stream/3` comes in. It's designed to create task processes from a list of items. For every item in the list, it will start a process and run the function we provide to process the item. It works just like `Enum.map/2` and `Task.async/2` combined, with one major difference: **you can set a limit on the number of processes running at the same time.** This is an example of handling *back-pressure*, which is great at preventing sudden spikes of system usage. In other words, you get **concurrency** and **performance** without sacrificing **reliability**.
+
+`async_stream/3` returns a `Stream`, which are data structues that hold one or more operations that don't run immediately, only when explicityly told so.
+
+For example:
+
+```elixir
+Task.async_stream(emails, &Sender.send_email/1)
+```
+
+Instead of a result, we get a function back. It's important to understand how streams work, so let's take a quick detour.
+
+```elixir
+Stream.map([1, 2, 3], &(&1 * 2))
+```
+
+If you were to run the above with `Enum.map/2` you would get the result `[2,4,6]`. One way to run a stream is to use the `Stream.run/1` function. However, `run/1` always returns `:ok`, so it is only useful when you are not interested in the final result. Instead, you can use `Enum.to_list/1`, which will try to convert the stream to a `List` data structure. Consequently, all operations in the stream will run. Other functions in the `Enum` module will also force the stream to run, such as `Enum.reduce/3`. You can use them if you intend to do more work with the result.
+
+If we update our sender function to look like the following...
+
+```
+def async_stream_notify_all(emails) do
+  email
+  |> Task.async_stream(&send_email/1)
+  |> Enum.to_list()
+end
+```
+
+and run it...
+
+```elixir
+Sender.async_stream_notify_all(emails)
+```
+
+###### Max Concurrency
+
+The output is similar to the one from `Task.async/2`. However, depending on how many logical cores your machine has, the time it takes for the function to complete may be different. By default, the limit of how many processes can be running at the same time is set to the logical cores available in the system. You can change this behavior by passing in an option for `:max_concurrency` like so `Task.async_stream(list, task_fn, max_concurrency: 1)`.
+
+###### Ordered
+
+Another option that needs mentioning is `ordered`. By default, `async_stream/3` assumes we want the results in the same order as they were originally. This order preservation can potentially slow down our processing, so if you don't need to rely on ordering, you can pass `ordered: false` as an option.
+
+###### Timeouts
+
+Processes started by `async_stream/3` are also subject to timeouts, just like for `start/1` and `async/2`. The `:timeout` optional parameter defaults to 5000ms. If a timeout is encountered, it produces an exception, stopping the whole stream and crashing the current process. This behavior can be changed using an optional `:on_timeout` argument, which you can set to `:kill_task`, similar to `:brutal_kill`. If this option is set, the stream will ignore individual task timeouts and carry on processing the others.

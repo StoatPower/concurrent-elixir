@@ -147,3 +147,120 @@ Another option that needs mentioning is `ordered`. By default, `async_stream/3` 
 ###### Timeouts
 
 Processes started by `async_stream/3` are also subject to timeouts, just like for `start/1` and `async/2`. The `:timeout` optional parameter defaults to 5000ms. If a timeout is encountered, it produces an exception, stopping the whole stream and crashing the current process. This behavior can be changed using an optional `:on_timeout` argument, which you can set to `:kill_task`, similar to `:brutal_kill`. If this option is set, the stream will ignore individual task timeouts and carry on processing the others.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Linking Processes
+
+`Task` processes are usually automatically linked to the process that started them. Process links have an important role when building concurrent and fault-tolerant applications. They help us immediately shut down parts of the system, or even the whole system when needed, preventing the application from running with a bad state.
+
+When two processes are linked, they form a special relationship--as soon as one exits, the other will be notified. When you have a chain of linked processes, all of them will eventually be notified when a crash happens. By default, *linked processes will terminate and clean up the memory they use, preventing other potential problems down the line*. Letting chain reactions happen like this only makes sense when the error is severe.
+
+You can isolate crashes by configuring a process to *trap exits*. Trapping an exit means acknowledging the exit message of a linked process, but continuing to run instead of terminating. This also means the exit message will not be propagated further to other processes. You can configure a process to trap exits manually, but usually you want to use a special type of process called a *supervisor*.
+
+Most utility functions in the `Task` module create process links automatically, linking to the current process, but there are some that don't. You have the choice to link or not to link to the current process, but you have to choose the right function. Most functions that link to the current process by default have an alternative, usually ending with `_nolink`. For example, `Task.Supervisor.async_nolink/3` is the alternative to `Task.async/1`. All functions in the `Task.Supervisor` module are designed to be linked to a supervisor.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Meeting the Supervisor
+
+###### Task.Supervisor
+
+Elixir supervisors are responsible for the processes assigned them. Subordinate processes are also required to report back to their supervisor, who has to ensure everything is running smoothly. Supervisors come with a set of features that allow them to effectively manage other processes. They can **start** and **stop** processes and **restart** them in case of unforeseen system errors. *They are configured to trap exits, so when a supervised process exits with an error, that error will be isolated and it won't propagate further*.
+
+Any OTP process can be supervised and you can add a supervisor as a child of another supervisor. All you have to do is ask the supervisor to start the process you want to be managed. This allows us to easily build a hierarchy of processes called a *supervision tree*.
+
+When you start a mix project with the `--sup` flag, you automatically get a top level supervisor set up for you in the `Application` file.
+
+We don't want our current process to crash if a single task crashes, so we will isolate potential errors by starting the tasks' processes under a supervisor. The *Supervisor behaviour* is useful for creating supervisor processes that adhere to your own design goals and implementation details. There are some built-in supervisors which we can use out-of-the-box, however, and one of them is `Task.Supervisor`, which we will use now.
+
+```
+def start(_type, _args) do
+  children = [
+    {Task.Supervisor, name: Sender.EmailTaskSupervisor}
+  ]
+
+  opts = [strategy: :one_for_one, name: Sender.Supervisor]
+  Supervisor.start_link(children, opts)
+end
+```
+
+###### Child Specifications
+
+The element we added is called a *child specification*. There are different formats for writing child specs, but most of the time it is a tuple, containing information about the child process. This information is used by the supervisor to identify, start, and link the process.
+
+Here we specify we are using `Task.Supervisor` and we register the process with a name. The child spec could also be a map, which, while more verbose, is useful for setting other configuration options.
+
+```
+def start(_type, _args) do
+  children = [
+    %{
+      id: Sender.EmailTaskSupervisor,
+      start: {
+        Task.Supervisor,
+        :start_link,
+        [[name: Sender.EmailTaskSupervisor]]
+      }
+    }
+  ]
+
+  opts = [strategy: :one_for_one, name: Sender.Supervisor]
+  Supervisor.start_link(children, opts)
+end
+```
+
+There is also a helper function `Supervisor.child_spec/1` which returns a map and lets you override only the keys you need.
+
+The supervisor is now ready to use. It's as simple as that.
+
+###### Using the Supervisor
+
+To use the new `Task.Supervisor`, we need to change our `notify_all/1` function to resemeble the following:
+
+```
+def notify_all(emails) do
+  Sender.EmailTaskSupervisor
+  |> Task.Supervisor.async_stream_nolink(emails, &send_email/1)
+  |> Enum.to_list()
+end
+```
+
+```elixir
+Sender.supervised_notify_all(emails ++ ["bad@world.com"])
+```
+
+### Understanding Let It Crash
+
+We used `Task.Supervisor` to isolate a process crash, but it may seem strange we didn't prevent the crash by simply adding error handling in the `send_email/1` function. This was done for didactic reasons; **in practice, you should provide error handling when you expect an error to occur, and leave the rest to the supervisor as a last restort**.
+
+**Defensive programming** is a term used in many programming language communities that describes the practice of relentlessly trying to cover every single possible scenario for failure, even when some scenarios are very unlikely to happen and not worth dealing with.
+
+In Erlang and Elixir, programmers focus more on how the system can *recover from crashes* versus how to *prevent all crashes*. You can choose to allow a part (or even the whole) of the application to crash and restart, but handle other errors yourself.
+
+###### Restart Strategies
+
+Supervisors come into play here again. They can isolate crashes, but they can also restart child processes. There are three different *restart values* available to us:
+
+* `:temporary` will never restart child processes
+* `:transient` will restart child processes but only when they exit with an error
+* `:permanent` will always restarts children, keeping them running, even when they try to shut down without an error
+
+Depending on the frequency of the crash, the supervisor itself can also terminate when a child process cannot be recovered. Remember that a supervisor's responsibility is to watch over its processes. If a `:transient` or `:permanent` restart value is used and a process keeps crashing, the supervisor will exit, because it has failed to restart that process.
+
+The built-in `Task.Supervisor` is already using the `:temporary` restart value for child processes by default. It's sensible as a default because it prevents all tasks processes from crashing if another task exits with an error.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Wrapping Up
+
+Although the `Task` module is very powerful and versatile, it is only useful for running one-off functions concurrently. As a result, `Task` processes are short-lived and exit as soon as they complete. In the next chapter, we're going to introduce another type of process, which is capable of running and maintaining state for as long as we need it to. **It is going to completely change the way you build applications forever, and this is not an exaggeration**.
+
+## 2. Long-Running Processes Using GenServer
+
+Concurrent work often takes a long time to complete, such as when you're importing a large amount of user data from another service or relying on third-party APIs, for example.
+
+This presents several challenges when working with just the `Task` module. What if an API service goes briefly offline or a network error causes the task to fail? Do you need to increase the `:timeout` setting because the network is slow? How do you show progress to the user and provide better user experience?
+
+There are also times when we want to run some code in the background continuously.
+
+These and many other problems could be solved by using a `GenServer`, short for *generic server*. Just like a Web server, it listens for requests and can respond with a result. They also have their own state, which they keep in memory until the process exits. And there a lot more options when it comes to supervising `GenServer` processes and dealing with potential errors.

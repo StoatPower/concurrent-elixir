@@ -9,7 +9,15 @@ defmodule Sender do
     {:ok, "email_sent"}
   end
 
-  def notify_all(emails) do
+  def async_notify_all(emails) do
+    Enum.each(emails, fn email ->
+      Task.start(fn ->
+        send_email(email)
+      end)
+    end)
+  end
+
+  def sync_notify_all(emails) do
     Enum.each(emails, &send_email/1)
   end
 

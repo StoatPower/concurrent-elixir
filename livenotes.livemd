@@ -598,3 +598,85 @@ We need to consider three different outcomes when handling the result:
 * Success, when the job completes and returns `{:ok, data}`
 * Initial error, when it fails the firs time with `:error`
 * Retry error, when we attempt to rerun the job and also receive `:error`
+
+```
+  ...
+
+  defp handle_job_result({:ok, _data}, state) do
+    Logger.info("Job completed #{state.id}")
+    %Jobber.Job{state | status: "done"}
+  end
+
+  defp handle_job_result(:error, %{status: "new"} = state) do
+    Logger.warn("Job errored #{state.id}")
+    %Jobber.Job{state | status: "errored"}
+  end
+
+  defp handle_job_result(:error, %{status: "errored"} = state) do
+    Logger.warn("Job retry failed #{state.id}")
+    new_state = %Jobber.Job{state | retries: state.retries + 1}
+
+    if new_state.retries == state.max_retries do
+      %Jobber.Job{new_state | status: "failed"}
+    else
+      new_state
+    end
+  end
+
+  ...
+
+```
+
+And finally, a callback to process the `:retry` message. This will immediately trigger another `:run` message.
+
+```
+  ...
+
+  def handle_info(:retry, state) do
+    # Deletegate work to the `handle_continue/2` callback
+    {:noreply, state, {:continue, :run}}
+  end
+
+end
+
+```
+
+<!-- livebook:{"break_markdown":true} -->
+
+And to give it a try
+
+```
+GenServer.start(Jobber.Job, work: fn -> Process.sleep(5000); {:ok, []} end)
+```
+
+And to test the retry logic, let's try with a function that returns an `:error`.
+
+```
+GenServer.start(Jobber.Job, work: fn -> Process.sleep(5000); :error end)
+```
+
+<!-- livebook:{"break_markdown":true} -->
+
+We're in a much better position here, however, we can do more. Notice we were using `GenServer.start/2` to start the process, which is similar to `Task.start/1` in a way, in that it starts a process without linking it to the parent process. However, if a `Job` crashes due to an error, we're going to lose the process.
+
+We can opt for using `GenServer.start_link/2` instead, but now we have a different problem. The parent process will be linked, and any crash from a `Job` process will also propagate to the parent.
+
+The best solution is to start all `Job` processes under a supervisor, which will take care of restarting the processes in the event of an error, and start jobs on demand.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Introducing DynamicSupervisor
+
+`DynamicSupervisor` is another ready-to-use supervisor available to you. It can start any `GenServer` process on demand.
+
+```
+def start(_type, _args) do
+  children = [
+    {DynamicSupervisor, strategy: :one_for_one, name: Jobber.JobRunner},
+  ]
+  
+  opts = [strategy: :one_for_one, name: Jobber.Supervisor]
+  Supervisor.start_link(children, opts)
+end
+
+```

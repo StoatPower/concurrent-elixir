@@ -4,6 +4,10 @@ defmodule Jobber.Job do
 
   defstruct [:work, :id, :max_retries, retries: 0, status: "new"]
 
+  def start_link(args) do
+    GenServer.start_link(__MODULE__, args)
+  end
+
   def init(args) do
     work = Keyword.fetch!(args, :work)
     id = Keyword.get(args, :id, random_job_id())
@@ -29,6 +33,11 @@ defmodule Jobber.Job do
     end
   end
 
+  def handle_info(:retry, state) do
+    # Deletegate work to the `handle_continue/2` callback
+    {:noreply, state, {:continue, :run}}
+  end
+
   defp handle_job_result({:ok, _data}, state) do
     Logger.info("Job completed #{state.id}")
     %Jobber.Job{state | status: "done"}
@@ -40,7 +49,7 @@ defmodule Jobber.Job do
   end
 
   defp handle_job_result(:error, %{status: "errored"} = state) do
-    Logger.warn("Job errored #{state.id}")
+    Logger.warn("Job retry failed #{state.id}")
     new_state = %Jobber.Job{state | retries: state.retries + 1}
 
     if new_state.retries == state.max_retries do

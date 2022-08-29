@@ -680,3 +680,177 @@ def start(_type, _args) do
 end
 
 ```
+
+We'll then create a helper function for starting jobs in `jobber.ex`.
+
+```
+  alias Jobber.{JobRunner, Job}
+
+  def start_job(args) do
+    DynamicSupervisor.start_child(JobRunner, {Job, args})
+  end
+```
+
+This will fail if we run it now. The reason? DynamicSupervisor expects a `start_link/1` function to be implemented on the `GenServer`, which it will use to start and link the process automatically.
+
+Adding the following to the `job.ex` file:
+
+```
+  def start_link(args) do
+    GenServer.start_link(__MODULE__, args)
+  end
+```
+
+But if you run this now with `Jobber.start_job(work: good_job)`, you get an endless stream of jobs being started! What's up?
+
+<!-- livebook:{"break_markdown":true} -->
+
+#### Process Restart Values Revisited
+
+By default, `GenServer` processes are always restarted by their supervisor, which is the `:permanent` setting. In our case, we intentionally shut down the process. However, `JobRunner` thinks something must have gone wrong, so it will keep restarting the process forever. We can easily fix this by using the `:transient` restart option, which tells the supervisor not to restart the process if it is exiting normally.
+
+`use GenServer, restart: :transient`
+
+This should fix the infinite retries when the process ends in an error.
+
+But wait, there's more! What about when the process raises an exception? If that happens, the process gets stuck again: it continually restarts by throwing the same exception over and over. What did we miss? The restart configuration on the supervisor itself!
+
+#### Adjusting Restart Frequency
+
+`JobRunner` has two settings--`max_restarts` and `max_seconds`--that control something we call *restart frequency*. By default, `max_restarts` is set to 3 and `max_seconds` is set to 5. As a result, during a five-second time window, a supervisor will attempt to restart a process three times, before it gives up.
+
+Our `doomed_job` calls `Process.sleep/1` for 5000ms. This means the supervisor will have time for only one restart, until the five-second window expires. Since our fake function is taking a fixed amount of time to run and error, this process of restarting continues forever.
+
+Let's increase `max_seconds` to 30 seconds in `application.ex`.
+
+```
+  ...
+
+  def start(_type, _args) do
+    job_runner_config = [
+      strategy: :one_for_one,
+      max_seconds: 30,
+      name: Jobber.JobRunner
+    ]
+
+    children = [
+      {DynamicSupervisor, job_runner_config}
+    ]
+
+  ...
+```
+
+Restart IEX and take note of the PID of the `JobRunner` process `Process.whereis(Jobber.JobRunner)` and then rerun `Jobber.start_job(work: doomed_job)`. It should fail 4 times (3 restarts after first failure) and it seems at first blush all is good. But if you check the PID of the supervisor again, you'll notice that it has restarted as well.
+
+If a `:transient` or `:permanent` restart option is used and a process keeps crashing, the supervisor will exit, because it failed to restart that process and ensure the reliability of the system. **As a result of `JobRunner` exiting, any concurrent `Job` processes will also be terminated. Even if a single process fails to be recovered, it could endanger all other running processes.** *However, this can be easily fixed by adding a supervisor for each `Job` process, which will handle restarts and gracefully exit when its process fails.*
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Implementing a Supervisor
+
+So far we've used two types of supervisors--`Task.Supervisor` and `DynamicSupervisor`. They're great because they allow you to start processes on demand. However, they are both made with a specific goal in mind, and sometimes you need greater configurability over how the supervisor works.
+
+This is when you reach for the `Supervisor` behaviour to create your own supervisor from scratch. We'll do that now and put it in front of each `Job` process.
+
+The last restart strategy we've yet to look at is `:temporary`. This value tells teh supervisor to ignore the process and don't worry about restarting it, even when the child process exits with an error.
+
+Our goal is to make `JobRunner` start an intermediary supervisor for each job, which in turn will start the actual `Job` process. This new one will restart the `Job` process if needed, but will use `:temporary`, so it won't cause further damage if it fails.
+
+The following figure shows what the supervision tree will look like:
+
+<!-- livebook:{"break_markdown":true} -->
+
+<!-- Learn more at https://mermaid-js.github.io/mermaid -->
+
+```mermaid
+graph TD;
+  JobberApp("Jobber [Application]")-->JobRunner("JobRunner [DynamicSupervisor]");
+  JobRunner-->JobSupervisor1("JobSupervisor [Supervisor]");
+  JobRunner-->JobSupervisor2("JobSupervisor [Supervisor]");
+  JobRunner-->JobSupervisor3("JobSupervisor [Supervisor]");
+  JobSupervisor1-->Job1("Job [GenServer]");
+  JobSupervisor2-->Job2("Job [GenServer]");
+  JobSupervisor3-->Job3("Job [GenServer]");
+```
+
+<!-- livebook:{"break_markdown":true} -->
+
+We'll implement the `JobSupervisor` like so:
+
+```
+defmodule Jobber.JobSupervisor do
+  use Supervisor, restart: :temporary
+
+  def start_link(args) do
+    Supervisor.start_link(__MODULE__, args)
+  end
+
+  def init(args) do
+    children = [
+      {Jobber.Job, args}
+    ]
+
+    options = [strategy: :one_for_one, max_seconds: 30]
+
+    Supervisor.init(children, options)
+  end
+end
+```
+
+These functions should look similar to what we implemented when creating a `GenServer`, but there are some differences as well.
+
+The `JobSupervisor` process also takes arguments, which are handed over to the `init/1` function. Then we define a list of children, which in this case is just a single `Job` process. Instead of returning a tuple, we delegate the rest of the work to `Supervisor.init/2`.
+
+Finally, we will need to modify `Jobber.start_job/1` to use `JobSupervisor` instead of running the `Job` process directly.
+
+```
+  ...
+  
+  alias Jobber.{JobRunner, JobSupervisor}
+
+  def start_job(args) do
+    DynamicSupervisor.start_child(JobRunner, {JobSupervisor, args})
+  end
+
+  ...
+```
+
+And if we repeat the exercise from before, you'll now see that the PID for `Jobber.JobRunner` remains the same! The DynamicSupervisor has remained alive under the same process even though one of its children failed.
+
+###### Supervisor Strategies
+
+Thre are three kinds of supervision strategies to consider when implementing a supervisor:
+
+* `:one_for_one` - restart only the affected child; good for unrelated children
+* `:one_for_all` - restart all siblings of the affected child; good for fully dependent children
+* `:one_for_rest` - restart only the siblings after the affected child; good for when children depend on the previous siblings but not those following it
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Naming Processes Using the Registry
+
+Our job-processing system is looking pretty good, but we are going to add one final feature. Sometimes `GenServer` processes could be doing intensive work, so it could be useful to limit the number of certain kind of jobs running concurrently. For example, you may want to restrict data imports from a third party system. We already support having a unique `id` for each `Job` process, so we just need to learn about process naming to make this work.
+
+Until now, we used the `PID` we obtained from starting the process to interact with it. However, we can optionally provide a `:name` value when starting a process, which can be used later instead of a `PID`. This way, you don't have to keep track of all `PID`s. Functions like `GenServer.cast/2` and `GenServer.call/3` also accept a name instead of a process identifier.
+
+To make this easier, we'll use a built-in module called `Registry`. It's a very efficient key-value store with some useful functionality.
+
+Typically, the `:name` is set when we link a process using `start_link/1`. There are three types of accepted values when naming a process:
+
+* An atom, like `:job_runner`. This includes module names, since they're atoms under the hood
+* A `{:global, term}` tuple like `{:global, :job_runner}`, which registers the process globally. *Useful for distributed applications*
+* A `{:via, module, term}` tuple, where `module` is an Elixir module that would take care of the registration process, using the value `term`
+
+Using Elixir atoms may seem convenient, but could be a problem since atoms are not garbage collected by the Erlang VM, and there are soft limits on how many could be used. This is where the `Registry` comes in. It allows us to use strings, rather than atoms, which don't have the same limitation and are generally much easier to work with. The `Registry` also comes with some helpers for looking up processes by name and filtering the results.
+
+Each `Registry` works as a process which you have to include in your application supervision tree. You can even start multiple registries if you want to.
+
+#### Starting a Registry Process
+
+Creating and starting a `Registry` is easy.
+
+In `application.ex`:
+
+```
+
+```

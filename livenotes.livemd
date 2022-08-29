@@ -539,4 +539,62 @@ Create a new file `jobber/job.ex` and `use GenServer`.
 
 We'll use a struct to keep track of the process state. Each job will have several fields, such as a short `id` to uniquely identify the process, the `work` function itself, and the already familiar `retries` and `max_retries`. We will also keep track of the `status` of each job, which will either be `new`, `errored`, `failed`, or `done`.
 
-Add the following struct def to `job.ex`.
+```
+defmodule Jobber.Job do
+  use GenServer
+  require Logger
+
+  defstruct [:work, :id, :max_retries, retries: 0, status: "new"]
+
+  ...
+```
+
+Our `init/1` function will extract initial arguments -- `:work`, `:id`, and `:max_retries`, assign them to a new `%Job{}` struct, and return with a continuation call to `:run`.
+
+```
+  ...
+
+  def init(args) do
+    work = Keyword.fetch!(args, :work)
+    id = Keyword.get(args, :id, random_job_id())
+    max_retries = Keyword.get(arg, :max_retries, 3)
+
+    state = %Job{
+      id: id,
+      work: work,
+      max_retries: max_retries
+    }
+    {:ok, state, {:continue, :run}}
+  end
+
+  ...
+```
+
+> Note: add `:crypto` to the `extra_applications:` in `mix.exs` so that we can generate default IDs
+
+Our `handle_continue/2` function attempts to run the `work` function and retrieve the result. If it has errored, we will schedule retry attempts.
+
+```
+  ...
+
+  def handle_continue(:run, state) do
+    new_state = state.work.() |> handle_job_result(state)
+
+    if new_state.status == "errored" do
+      Process.send_after(self(), :retry, 5000)
+      {:noreply, new_state}
+    else
+      Logger.info("Job exiting #{state.id}")
+      {:stop, :normal, new_state}
+    end
+  end
+
+  ...
+
+```
+
+We need to consider three different outcomes when handling the result:
+
+* Success, when the job completes and returns `{:ok, data}`
+* Initial error, when it fails the firs time with `:error`
+* Retry error, when we attempt to rerun the job and also receive `:error`

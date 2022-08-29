@@ -4,13 +4,34 @@ defmodule Jobber.Job do
 
   defstruct [:work, :id, :max_retries, retries: 0, status: "new"]
 
+  ###
+  ### API
+  ###
+
   def start_link(args) do
-    GenServer.start_link(__MODULE__, args)
+    args = Keyword.put_new(args, :id, random_job_id())
+
+    id = Keyword.get(args, :id)
+    type = Keyword.get(args, :type)
+
+    GenServer.start_link(__MODULE__, args, name: via(id, type))
   end
+
+  def running_imports() do
+    match_all = {:"$1", :"$2", :"$3"}
+    guards = [{:"==", :"$3", "import"}]
+    map_result = [%{id: :"$1", pid: :"$2", type: :"$3"}]
+    Registry.select(Jobber.JobRegistry, [{match_all, guards, map_result}])
+  end
+
+
+  ###
+  ### Server Callbacks
+  ###
 
   def init(args) do
     work = Keyword.fetch!(args, :work)
-    id = Keyword.get(args, :id, random_job_id())
+    id = Keyword.get(args, :id)
     max_retries = Keyword.get(args, :max_retries, 3)
 
     state = %Jobber.Job{
@@ -38,6 +59,10 @@ defmodule Jobber.Job do
     {:noreply, state, {:continue, :run}}
   end
 
+  ###
+  ### Private Helpers
+  ###
+
   defp handle_job_result({:ok, _data}, state) do
     Logger.info("Job completed #{state.id}")
     %Jobber.Job{state | status: "done"}
@@ -62,5 +87,9 @@ defmodule Jobber.Job do
   defp random_job_id() do
     :crypto.strong_rand_bytes(5)
     |> Base.url_encode64(padding: false)
+  end
+
+  defp via(key, value) do
+    {:via, Registry, {Jobber.JobRegistry, key, value}}
   end
 end

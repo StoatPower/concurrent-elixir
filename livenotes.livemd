@@ -852,5 +852,77 @@ Creating and starting a `Registry` is easy.
 In `application.ex`:
 
 ```
+  ...
+
+  children = [
+    {Registry, keys: :unique, name: Jobber.JobRegistry},
+    {DynamicSupervisor, job_runner_config}
+  ]
+
+  ...
+```
+
+Adding a `Registry` is similar to adding other processes. The `:keys` setting refers to the qualities of the names of the processes we are going to register. `:unique` of course enforces each key to be unique, but you can also set it to `:duplicate` if duplicates are allowed.
+
+#### Registering New Processes
+
+We'll be making changes to `Jobber.Job` and the first one will see the addition of a common helper function Elixir devs add when using registries.
 
 ```
+  ...
+
+  defp via(key, value) do
+    {:via, Registry, {Jobber.JobRegistry, key, value}}
+  end
+
+  ...
+```
+
+This `via/2` function returns a tuple that conforms to the required naming specification. The format is always `{:via, Registry, config}`, where `config` is also a tuple and can be either `{registry_process, key}` or `{registry_process, key, value}`. The extra `value` element is useful for storing metadata about the process. In our case, we will label each job with a type description to make it easier to find out which process is doing what.
+
+Replacing the `start_link/1` in `Jobber.Job`:
+
+```
+  ...
+
+  def start_link(args) do
+    args = Keyword.put_new(args, :id, random_job_id())
+
+    id = Keyword.get(args, :id)
+    type = Keyword.get(args, :type)
+
+    GenServer.start_link(__MODULE__, args, name: via(id, type))
+  end
+
+  ...
+
+```
+
+We've added an extra `:name` argument to name the process using our `via/2` helper function. The `:type` argument will be used later. We no longer need to generate a new `id` in the `init/1` function, since this is now done in `start_link/2`, so update the line `id = Keyword.get(args, :id)`.
+
+That's it. Now we can start using the data stored in the registry to put a limit on certain jobs.
+
+#### Querying the Registry
+
+The `Registry` module give you a handy function: `select/2`. It uses a matching syntax from Erlang's Mnesia. Let's add a helper function to `jobber.ex` to retrieve all running processes labeled with `import`:
+
+```
+  ...
+
+  def running_imports() do
+    match_all = {:"$1", :"$2", :"$3"}
+    guards = [{:"==", :"$3", "import"}]
+    map_result = [%{id: :"$1", pid: :"$2", type: :"$3"}]
+    Registry.select(Jobber.JobRegistry, [{match_all, guards, map_result}])
+  end
+
+  ...
+```
+
+Breaking this down...
+
+* `match_all` is a wildcard that matches all entries in the registry
+* `guards` is a filter that filters results by the third element in the tuple, which has to be equal to "import"
+* `map_result` is transforming the result by creating a list of maps, assigning each element of the tuple to a key, which makes the result a bit more readable
+
+Each value in the `Registry` is a tuple in the form of `{name, pid, value}`. In our case, the `name` is the `id`, and `value` is the `type` label.

@@ -264,3 +264,279 @@ This presents several challenges when working with just the `Task` module. What 
 There are also times when we want to run some code in the background continuously.
 
 These and many other problems could be solved by using a `GenServer`, short for *generic server*. Just like a Web server, it listens for requests and can respond with a result. They also have their own state, which they keep in memory until the process exits. And there a lot more options when it comes to supervising `GenServer` processes and dealing with potential errors.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Starting with a Basic GenServer
+
+Start by creating a new module: `lib/send_server.ex`.
+
+```
+defmodule SendServer do
+  use GenServer
+
+end
+```
+
+The `use` macro does two things for us. First, it automatically injects the line `@behaviour GenServer` into our module. Second, it provides a default `GenServer` implementation for us by injecting all functions required by the `GenServer` behaviour, known as *callbacks*. Callbacks allow you to customize the `GenServer` process by adding your own business logic to it.
+
+### GenServer Callbacks In Depth
+
+You implement a callback by declaring it in the `SendServer` module like any other function. By doing this, you are replacing the default function that `GenServer` provides. This is sometimes called *overriding* the default implementation. When implementing a callback, there are two things you need to know:
+
+* What arguments the callback function takes
+* What return values are supported
+
+We're going to cover the following callback functions
+
+* `handle_call/3`
+* `handle_cast/2`
+* `handle_continue/2`
+* `handle_info/2`
+* `init/1`
+* `terminate/2`
+
+We're going to skip `code_change/2` and `format_status/2` for now.
+
+<!-- livebook:{"break_markdown":true} -->
+
+#### Initializing the Process
+
+The `init/1` callback runs as soon as the process starts. When started, you can optionally provide a list of arguments. This list is made available to you in the `init/1` callback. It's a convenient way to provide configuration details at runtime for the process. The initial state of the `GenServer` is also created in `init/1`.
+
+Our goal here: extend `SendServer` with the ability to send emails. If an email fails to send for some reason, we will try re-sending it, but only for the maximum number of retries.
+
+Add the following to `send_server.ex`.
+
+```
+def init(args) do
+  IO.puts("Received arguments: #{inspect(args)}")
+  max_retries = Keyword.get(args, :max_retries, 5)
+  state = %{emails: [], max_retries: max_retries}
+  {:ok, state}
+end
+```
+
+We use the argument `max_retries` if present, otherwise we default to five retries. We also keep track of all sent emails using the `emails` list. These are kept in the initial state for the process, which is returned with `{:ok, state}`.
+
+```
+# To start it:
+
+{:ok, pid} = GenServer.start(SendServer, [max_retries: 1])
+
+# To stop it:
+
+GenServer.stop(pid)
+```
+
+###### Common result values for `init/1`
+
+* `{:ok, state}`
+* `{:ok, state, {:continue, term}}`
+* `:ignore`
+* `{:stop, reason}`
+
+The extra option `{:continue, term}` is great for doing post-init work. You may be tempted to add complex logic to `init/1`, such as fetching info from the database to populate the `GenServer` state, but that's not desirable because the `init/1` function is synchronous and should be quick. This is where `{:continue, term}` becomes really useful. If you return `{:ok, state, {:continue, :fetch_from_database}}`, the `handle_continue/2` callback will be invoked after `init/1`, so you can provide the following implementation:
+
+```
+def handle_continue(:fetch_from_database, state) do
+  # called after init/1
+end
+```
+
+The last two return values help us stop the process from starting. If the given configuration is invalid, or something else goes awry, we can return either `:ignore` or `{:stop, reason}`. The difference is that if the process is under a supervisor, `{:stop, reason}` will make the supervisor restart it, while `:ignore` wont' trigger a restart.
+
+<!-- livebook:{"break_markdown":true} -->
+
+#### Breaking Down Work in Multiple Steps
+
+The `handle_continue/2` callback is a recent addition to `GenServer`. Rather than blocking the whole application from starting, we return `{:ok, state, {:continue, term}}` from the `init/1` callback and use `handle_continue/2`.
+
+###### Common return values for `handle_continue/2`:
+
+* `{:noreply, new_state}`
+* `{:noreply, new_state, {:continue, term}}`
+* `{:stop, reason, new_state}`
+
+<!-- livebook:{"break_markdown":true} -->
+
+#### Sending Process Messages
+
+One of the highlights of `GenServer` processes is you can interact with them while they're still running. This is done by sending messages to the process. If you want to get some info back, you use `GenServer.call/3`. When you don't need a result back, you can use `GenServer.cast/2`. Both accept the process identifier as their first argument, and a message to send to the process as the second argument. Messages can be any Elixir term.
+
+When the `cast/2` and `call/3` functions are u sed, the `handle_cast/2` and `handle_call/3` callbacks are invoked, respectively. Let's see how they work in practice. We will implement an interface to get the current process state, as well as start sending emails.
+
+Add the following to `send_server.ex`.
+
+```
+def handle_call(:get_state, _from, state) do
+  {:reply, state, state}
+end
+```
+
+It's common to use pattern matching when implementing callbacks; here we use `:get_state`. The arguments given to `handle_call/3` include the sender (`_from`) and the current process state.
+
+###### Common return values for `handle_call/3`
+
+* `{:reply, reply, new_state}`
+* `{:reply, reply, new_state, {:continue, term}}`
+* `{:stop, reason, reply, new_state}`
+
+The first return value, when used like we are above, returns the current state to the caller.
+
+You can use it like so:
+
+```
+GenServer.call(pid, :get_state)
+```
+
+We will use `handle_cast/2` for the sending of emails:
+
+```
+def handle_cast({:send, email}, state) do
+  # to do
+end
+```
+
+###### Common return values for `handle_cast/2`
+
+* `{:noreply, new_state}`
+* `{:noreply, new_state, {:continue, term}}`
+* `{:stop, reason, new_state}`
+
+Let's flesh out our `handle_cast/2` function by using our sender function
+
+```
+def handle_cast({:send, email}, state) do
+  Sender.send_email(email)
+  emails = [%{email: email, status: "sent", retries: 0}] ++ state.emails
+
+  {:noreply, %{state | emails: emails}}
+end
+```
+
+Example:
+
+```
+GenServer.cast(pid, {:send, "hello@email.com"})
+```
+
+<!-- livebook:{"break_markdown":true} -->
+
+#### Notifying the Process of Events
+
+Other than `GenServer.cast/2` and `GenServer.call/3`, you can also send a message to process using `Process.send/2`. This type of generic message will trigger the `handle_info/2` callback, which works just like `handle_cast/2` and can return the same set of tuples. Usually `handle_info/2` deals with system messages, typically keeping `send/2` for internal use while exposing `cast/2` and `call/3` for server API.
+
+Let's implement retries for the emails that fail to send using `handle_info/2`. We need to modify `sender.ex` so that one of the emails returns an error.
+
+We will use pattern matching on the return of `send_email/1` to get our status:
+
+```
+def handle_cast({:send, email}, state) do
+  status =
+    case Sender.send_email(email) do
+      {:ok, "email_sent"} ->
+        "sent"
+
+      :error ->
+        "failed"
+    end
+
+  emails = [%{email: email, status: status, retries: 0}] ++ state.emails
+
+  {:noreply, %{state | emails: emails}}
+end
+```
+
+And we will start periodically checking for failed emails to resend as soon as the server starts, so add the following just before the return statement in `init/1`:
+
+```
+Process.send_after(self(), :retry, 5000)
+```
+
+`Process.send_after/3` works just like `Process.send/2` except that it sends the message after the specified delay. The `self()` function returns the `pid` of the current process.
+
+Finally, we add the `handle_info(:retry, state)` function:
+
+```
+def handle_info(:retry, state) do
+  {failed, done} =
+    Enum.split_with(state.emails, fn item ->
+      item.status == "failed" && item.retries < state.max_retries
+    end)
+
+    retried =
+      Enum.map(failed, fn item ->
+          IO.puts("Retrying email #{item.email}...")
+
+          new_status =
+            case Sender.send_email(item.email) do
+              {:ok, "email_sent"} ->
+                "sent"
+
+              :error ->
+                "failed"
+            end
+
+        %{email: item.email, status: new_status, retries: item.retries + 1}
+      end)
+
+    Process.send_after(self(), :retry, 5000)
+    {:noreply, %{state | emails: retried ++ done}}
+end
+```
+
+<!-- livebook:{"break_markdown":true} -->
+
+#### Process Teardown
+
+`terminate/2` is usually invoked before the process exits, but only when the process *itself* is responsible for the exit. Most often, the exit will result from explicitly returning `{:stop, reason, state}` from a callback or when an unhandled exception happens within the process.
+
+> ###### Caution When Relying on `terminate/2`
+> 
+> There are cases when a GenServer process is forced to exit due to
+> an external event, for example, when the whole application shuts
+> down. In those cases, `terminate/2` will not be invoked by default. This
+> is something you have to keep in mind if you want to ensure that
+> important business logic always runs before the process exits. For
+> example, you may want to persist in-memory data (stored in the
+> process’s state) to the database before the process dies.
+> 
+> This is out of the scope of this book, but if you want to ensure
+> that terminate/2 is always called, look into setting `Process.flag(:trap_exit,
+> true)` on the process, or use `Process.monitor/1` to perform the required
+> work in a separate process.
+
+Let's implement a simple `terminate/2` function that prints the reason for termination:
+
+```
+def terminate(reason, _state) do
+  IO.puts("Terminating with reason #{reason}")
+end
+```
+
+But we have a problem. If you try running `GenServer.cast(pid, {:send, "some_email"})` several times in a row, `GenServer` will acknowledge all messages by returning `:ok`. However, it won't be able to perform the work straight away if it's busy doing something else. **After all, it is just a single process doing all the work.** Each message will be put in the process's *message queue* and executed one by one.
+
+Worse still, if you try using `GenServer.call(pid, :get_state)` while the process is still busy, you will get a timeout error.
+
+###### Using the Task Module with GenServer
+
+You can free up your `GenServer` process by using `Task.start/1` and `Task.async/2` to run code concurrently. Upon completion, the `Task` process wlil send messages back to `GenServer`, which you can process with `handle_info/2`. See the documentation for `Task.Supervisor.async_nolink/3` which contains some useful examples.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Building a Job-Processing System
+
+Rather than having a single `GenServer` that does all the work, we will start a `GenServer` process for each job. This will help us leverage concurrency and improve performance.
+
+Begin by scaffolding a new project called `jobber`.
+
+`mix new jobber --sub`
+
+#### Initializing the Job Process
+
+Create a new file `jobber/job.ex` and `use GenServer`.
+
+We'll use a struct to keep track of the process state. Each job will have several fields, such as a short `id` to uniquely identify the process, the `work` function itself, and the already familiar `retries` and `max_retries`. We will also keep track of the `status` of each job, which will either be `new`, `errored`, `failed`, or `done`.
+
+Add the following struct def to `job.ex`.

@@ -3,8 +3,8 @@ defmodule Sender do
   Documentation for `Sender`.
   """
 
-  def send_email("bad@world.com" = email), do:
-    raise "Ooops, couldn't send the email to #{email}!"
+  def send_email("konnichiwa@world.com" = _email), do:
+    :error
 
   def send_email(email) do
     Process.sleep(3000)

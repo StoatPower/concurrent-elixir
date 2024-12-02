@@ -46,7 +46,7 @@ When you need the result of the task, you can retrieve it using the `task` varia
 * `pid` is the identifier of the `Task` process itself
 * `ref` is the *process monitor reference*
 
-To retreive the result of the task, you can use either `Task.await/1` or `Task.yield/1` which accept a `Task` struct as an argument. **There is an important difference between the two, so choose wisely.** They both stop the program and try to retreive the result of the task. The difference comes from tehw ay they handle *process timeouts*.
+To retreive the result of the task, you can use either `Task.await/1` or `Task.yield/1` which accept a `Task` struct as an argument. **There is an important difference between the two, so choose wisely.** They both stop the program and try to retreive the result of the task. The difference comes from the way they handle *process timeouts*.
 
 Process timeouts ensure that processes don't get stuck waiting forever. For example:
 
@@ -61,7 +61,7 @@ end)
 |> Task.await()
 ```
 
-After piping the long-running process to `Task.await/1`, we timeout after 5 seconds and get an exception. When using `await/1`, we expect a task to finish within a certain amount of time. By default, it is set to 5000ms. You can cahnge this by passing an integer with the amount of ms as a second argument to `await/2` like so: `Task.await(task, 10_000)`. You can also disable the timeout by passing `:infinity`.
+After piping the long-running process to `Task.await/1`, we timeout after 5 seconds and get an exception. When using `await/1`, we expect a task to finish within a certain amount of time. By default, it is set to 5000ms. You can change this by passing an integer with the amount of ms as a second argument to `await/2` like so: `Task.await(task, 10_000)`. You can also disable the timeout by passing `:infinity`.
 
 In comparison, `Task.yield/1` simply returns `nil` if the task hasn't completed on time. The default timeout is also 5000ms. **You can also do `Task.yield(task)` repeatedly to check for a result, which is not allowed by `await/1`.** A completed task will either return `{:ok, result}` or `{:exit, reason}`.
 
@@ -124,7 +124,7 @@ If we update our sender function to look like the following...
 
 ```
 def async_stream_notify_all(emails) do
-  email
+  emails
   |> Task.async_stream(&send_email/1)
   |> Enum.to_list()
 end
@@ -215,7 +215,7 @@ The supervisor is now ready to use. It's as simple as that.
 
 ###### Using the Supervisor
 
-To use the new `Task.Supervisor`, we need to change our `notify_all/1` function to resemeble the following:
+To use the new `Task.Supervisor`, we need to change our `notify_all/1` function to resemble the following:
 
 ```
 def notify_all(emails) do
@@ -531,7 +531,7 @@ Rather than having a single `GenServer` that does all the work, we will start a 
 
 Begin by scaffolding a new project called `jobber`.
 
-`mix new jobber --sub`
+`mix new jobber --sup`
 
 #### Initializing the Job Process
 
@@ -926,3 +926,70 @@ Breaking this down...
 * `map_result` is transforming the result by creating a list of maps, assigning each element of the tuple to a key, which makes the result a bit more readable
 
 Each value in the `Registry` is a tuple in the form of `{name, pid, value}`. In our case, the `name` is the `id`, and `value` is the `type` label.
+
+#### Limiting Concurrency of Import JObs
+
+Let's put the new function to use in our main API at `jobber.ex`.
+
+Our new `start_job/1` function:
+
+```
+  ...
+
+  def start_job(args) do
+    if Enum.count(running_imports()) >= 5 do
+      {:error, :import_quota_reached}
+    else
+      DynamicSupervisor.start_child(JobRunner, {JobSupervisor, args})
+    end
+  end
+
+  ...
+```
+
+Now we effectively limit the running of "import" jobs to 5.
+
+<!-- livebook:{"break_markdown":true} -->
+
+### Inspecting Supervisors at Runtime
+
+When a supervision tree is up and running, you may want to get analytical data from it at some point. For example, how many processes are currently running under a particular supervisor, what kind of processes they are, and so on. We'll look at two functions that help answer those kinds of questions here.
+
+###### `count_children/1`
+
+The first is pretty obvious as to what it does. It's available in both `DynamicSupervisor` and `Supervisor` modules. When you call it with a `PID` or a name, you will get a map with the following keys and values:
+
+* `:supervisors` with total number of supervisor child processes, both active and inactive
+* `:workers` with total number of worker (non-supervisor) child processes, both active and inactive
+* `:specs` with the total number of all child processes, both active and inactive
+* `:active` with the total number of actively running child processes
+
+If you run a job, wait for it to complete, and then run `DynamicSupervisor.count_children(Jobber.JobRunner)` you may be surprised to see the result `%{active: 1, specs: 1, supervisors: 1, workers: 0}`, showing 1 for `:active`.
+
+###### `which_children/1`
+
+We can get more information about running child processes by using `which_children/1`. This function returns a list of tuples, and each has four elements:
+
+* The `id` of the child process, which could be `:undefined` for dynamically started processes
+* The `PID` of the child process or the value `:restarting` when the process is in the middle of a restart
+* The type of process, either `:worker`, or `:supervisor`
+* The module implementation, which is returned in a list
+
+It is implemented for both `DynamicSupervisor` and `Supervisor`.
+
+If you run `DynamicSupervisor.which_children(Jobber.JobRunner)` we get a clue as to what's going on. The result is `[{:undefined, #PID<0.172.0>, :supervisor, [Jobber.JobSupervisor]}]`. It's the `JobSupervisor` which was responsible for starting the `Job` process, and it's now running idle, since its only child process exited successfully. We can verify this by using `Supervisor.count_children/1` with the `PID` of the running `JobSupervisor`, like so:
+
+```
+
+iex> children = DynamicSupervisor.which_children(Jobber.JobRunner)
+[{:undefined, #PID<0.172.0>, :supervisor, [Jobber.JobSupervisor]}]
+
+iex> {_, pid, _, _} = List.first(children)
+[{:undefined, #PID<0.172.0>, :supervisor, [Jobber.JobSupervisor]}]
+
+iex> Supervisor.count_children(pid)
+%{active: 0, specs: 1, supervisors: 0, workers: 1}
+
+```
+
+As expected, there are zero active processes for this supervisor. A lightweight idle process is unlikely to cause any issue, but you can use these tools to find them and easily stop them manually, if needed with `Supervisor.stop/1`.

@@ -47,6 +47,8 @@ def open_airports_slow_or_infinite_flow() do
     }
   end)
   |> Flow.reject(&(&1.type == "closed"))
+  # limiting concurrency can be useful for example when debugging or you need all data in one place
+  # |> Flow.partition(stages: 1, window: window)
   |> Flow.partition(window: window, key: {:key, :country})
   |> Flow.group_by(& &1.country)
   |> Flow.on_trigger(fn acc, _partition_info, {_type, _id, trigger} ->
